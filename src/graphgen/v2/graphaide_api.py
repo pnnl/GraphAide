@@ -50,7 +50,7 @@ class GraphAide:
             graphdb_config=GraphDBConfig(
                 uri="neo4j://localhost:7687",
                 username="neo4j",
-                password="neo4jpwd",
+                password="your-neo4j-password",
             ),
         )
 
@@ -311,7 +311,8 @@ class GraphAide:
         filter_by_ontology: bool = False,
         merge: bool = False,
         jsonl_field_name: str = "text",
-        jsonl_lines_per_batch: int = 4,
+        jsonl_lines_per_batch: int | None = None,
+        raw_source_field: str | None = None,
         **kwargs,
     ) -> WorkflowResult:
         # DEBUG: Log what we have at the start
@@ -353,7 +354,8 @@ class GraphAide:
                 Merging is automatic for JSONL but must be explicitly requested for other formats.
                 Default False.
             jsonl_field_name: For JSONL files only. Field to extract per line. Default "text".
-            jsonl_lines_per_batch: For JSONL files only. Lines per batch sent to each extractor. Parallelism auto-scales. Default 4.
+            jsonl_lines_per_batch: For JSONL files only. Lines per batch sent to each extractor. Parallelism auto-scales. Default 4, or 1 when raw_source_field is set.
+            raw_source_field: For JSONL files only. Field whose value is stored as raw_source on each extracted node and edge (e.g. "origin_id"). Requires jsonl_lines_per_batch=1.
             **kwargs: Additional workflow parameters, e.g.:
                 - log_level (str): Logging level (DEBUG, INFO, WARNING, ERROR)
                 - section_chunking (bool): Use section-based PDF chunking
@@ -447,6 +449,7 @@ class GraphAide:
                     "file_path": file_path,
                     "jsonl_field_name": jsonl_field_name,
                     "jsonl_lines_per_batch": jsonl_lines_per_batch,
+                    "raw_source_field": raw_source_field,
                     "ontology_path": ontology_path,
                     "filter_by_ontology": filter_by_ontology,
                     "max_tokens_per_segment": max_tokens_per_segment,
@@ -508,7 +511,8 @@ class GraphAide:
         filter_by_ontology: bool = False,
         merge: bool = False,
         jsonl_field_name: str = "text",
-        jsonl_lines_per_batch: int = 4,
+        jsonl_lines_per_batch: int | None = None,
+        raw_source_field: str | None = None,
         **kwargs,
     ) -> WorkflowResult:
         """Extract knowledge graph and load directly to Neo4j.
@@ -542,7 +546,10 @@ class GraphAide:
                 If False (default), load raw extracted nodes (duplicates possible).
                 Applies to both regular files and JSONL. Default False.
             jsonl_field_name: For JSONL files only. Field to extract per line. Default "text".
-            jsonl_lines_per_batch: For JSONL files only. Lines per batch sent to each extractor. Parallelism auto-scales. Default 4.
+            jsonl_lines_per_batch: For JSONL files only. Lines per batch sent to each extractor.
+                Default 4, or 1 when raw_source_field is set. Must be 1 with raw_source_field.
+            raw_source_field: For JSONL files only. Field whose value is stored as raw_source
+                on every node and edge extracted from that line (e.g. "origin_id").
             **kwargs: Additional workflow parameters, e.g.:
                 - log_level (str): Logging level (DEBUG, INFO, WARNING, ERROR)
                 - section_chunking (bool): Use section-based PDF chunking
@@ -627,7 +634,7 @@ class GraphAide:
         if file_path and str(file_path).lower().endswith(".jsonl"):
             logger.info(f"Detected JSONL file: {file_path}")
             logger.debug(
-                f"  Field: {jsonl_field_name}, Lines per batch: {jsonl_lines_per_batch}"
+                f"  Field: {jsonl_field_name}, Lines per batch: {jsonl_lines_per_batch}, raw_source_field: {raw_source_field}"
             )
 
             return self.manager.run(
@@ -636,6 +643,7 @@ class GraphAide:
                     "file_path": file_path,
                     "jsonl_field_name": jsonl_field_name,
                     "jsonl_lines_per_batch": jsonl_lines_per_batch,
+                    "raw_source_field": raw_source_field,
                     "ontology_path": ontology_path,
                     "filter_by_ontology": filter_by_ontology,
                     "vector_stores": vector_stores,
@@ -701,6 +709,49 @@ class GraphAide:
             "kg_query",
             {"question": question, **kwargs},
         )
+
+    def graphquery(self, question: str, **kwargs) -> WorkflowResult:
+        """Generate a Cypher query for a question. The query is returned, not executed.
+
+        Args:
+            question: Natural language question about the graph.
+            **kwargs: Additional workflow parameters (e.g., log_level).
+
+        Returns:
+            WorkflowResult with the generated Cypher in result.answer
+            (also available as result.data["cypher"]).
+
+        Example:
+            result = graphaide.graphquery("What processes use copper?")
+            print(result.answer)
+        """
+        log_level = kwargs.pop("log_level", None)
+        if log_level:
+            from graphgen.v2.utils import setup_logging
+            setup_logging(log_level=log_level)
+
+        return self.manager.run("graph_query", {"question": question, **kwargs})
+
+    def graphwalk(self, question: str, **kwargs) -> WorkflowResult:
+        """Generate and validate a free-form read-only Cypher query without executing it.
+
+        The LLM writes the query, then it is checked for read-only keywords, a LIMIT
+        of 10 or less, and Neo4j EXPLAIN validation. Rejected attempts are retried.
+
+        Args:
+            question: Natural language question about the graph.
+            **kwargs: Additional workflow parameters (e.g., log_level).
+
+        Returns:
+            WorkflowResult with the validated Cypher in result.answer
+            (also available as result.data["cypher"]).
+        """
+        log_level = kwargs.pop("log_level", None)
+        if log_level:
+            from graphgen.v2.utils import setup_logging
+            setup_logging(log_level=log_level)
+
+        return self.manager.run("graph_walk", {"question": question, **kwargs})
 
     def explain(
         self, file_path: str, template_path: Optional[str] = None, **kwargs
@@ -863,7 +914,8 @@ class GraphAide:
         self,
         jsonl_path: str,
         field_name: str = "text",
-        lines_per_batch: int = 4,
+        lines_per_batch: int | None = None,
+        raw_source_field: str | None = None,
         ontology_path: str | None = None,
         use_jsonl_tracking: bool = True,
         **kwargs,
@@ -880,7 +932,9 @@ class GraphAide:
         Args:
             jsonl_path: Path to JSONL file (one JSON object per line)
             field_name: Field name to extract per line (default: "text")
-            lines_per_batch: Lines per batch sent to each extractor (default: 4)
+            lines_per_batch: Lines per batch sent to each extractor (default: 4, or 1 with raw_source_field)
+            raw_source_field: Field whose value is stored as raw_source on each extracted
+                node/edge (requires lines_per_batch=1)
             ontology_path: Path to ontology for filtering (optional)
             use_jsonl_tracking: Create SourceDocument/ChunkParagraph nodes (default: True)
             **kwargs: Additional workflow parameters
@@ -909,6 +963,7 @@ class GraphAide:
             file_path=jsonl_path,
             jsonl_field_name=field_name,
             jsonl_lines_per_batch=lines_per_batch,
+            raw_source_field=raw_source_field,
             ontology_path=ontology_path,
             **kwargs,
         )
